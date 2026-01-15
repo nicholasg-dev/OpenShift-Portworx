@@ -16,7 +16,7 @@ This guide provides recommendations and procedures based on a validated design. 
 - [Planning and Prerequisites](#-planning-and-prerequisites)
 - [Physical Infrastructure Implementation](#-physical-infrastructure-implementation)
 - [OpenShift Installation and Configuration](#-openshift-installation-and-configuration)
-- [Storage Integration and Configuration (Pure Storage CSI)](#-storage-integration-and-configuration-pure-storage-csi)
+- [Storage Integration and Configuration (Portworx Enterprise)](#-storage-integration-and-configuration-portworx-enterprise)
 - [OpenShift Virtualization Implementation](#-openshift-virtualization-implementation)
 - [Security Hardening](#-security-hardening)
 - [Day 2 Operations](#-day-2-operations)
@@ -82,6 +82,15 @@ The solution integrates multiple components in a validated architecture:
 | Memory (per Worker Node)      | 32GB (workload dependent)                           | 128GB (workload dependent)                            | 512GB+ (workload dependent)                                |
 | CPU (per Node)                | 2× Intel Xeon Silver/Gold (min 8 cores per socket)  | 2× Intel Xeon Gold 63xx / Platinum 83xx per node    | 2× Intel Xeon Platinum 83xx per node (or higher core count)|
 | Disk (per Control Node etcd)  | 150GB NVMe/SSD (low latency critical)               | 250GB NVMe/SSD (low latency critical)                 | 500GB+ NVMe (low latency critical)                         |
+| **Portworx Storage Drives (per Worker Node)** | **1× unformatted block device (100GB+)** for data pools. KVDB nodes need additional 64GB+ drive (450+ IOPS) | **2× NVMe drives (500GB+ each)** for data pools. KVDB nodes need dedicated 150GB+ drive (450+ IOPS) | **3+ NVMe drives (1TB+ each)** for data pools. KVDB nodes need dedicated 250GB+ NVMe (1000+ IOPS) |
+
+> **Important Notes on Portworx Storage:**
+> - **Architecture:** Portworx consumes Pure Storage FlashArray LUNs as raw block devices and aggregates them into a distributed storage pool
+> - **LUN Presentation:** FlashArray LUNs must be presented to OpenShift worker nodes via FC or iSCSI (configured on Pure Storage)
+> - **Unformatted Devices:** Block devices must be unformatted (no filesystem) for Portworx to use them
+> - **Internal KVDB:** Requires **exactly 3 nodes minimum** with dedicated metadata drives (see table above)
+> - **Device Types:** Prefer NVMe > SSD > HDD for performance. FlashArray provides high-performance block storage.
+> - **Multipathing:** Ensure multipath-tools are configured for redundant paths to FlashArray
 
 ### Software Requirements
 
@@ -91,10 +100,10 @@ The solution integrates multiple components in a validated architecture:
 | UCS Manager / FI Firmware       | 4.3(2)                  | Latest stable 4.3(4)+   | Consult Cisco HCL for OCP. Establish a firmware baseline.                 |
 | Pure Storage Purity OS          | 6.3.x                   | Latest stable 6.5.x+    | Required for latest storage features and CSI driver compatibility.        |
 | Pure Storage Plugin for vSphere | 4.x (if vSphere used)   | 5.0.0+ (if vSphere used)| For vSphere integration if managing VMs outside OCP Virtualization.       |
-| OpenShift Container Platform    | 4.14                    | 4.17 or later           | For newest platform capabilities and support lifecycle.                   |
+| OpenShift Container Platform    | 4.14                    | 4.16 or later           | For newest platform capabilities and support lifecycle. **Note:** OCP 4.16 is the latest officially validated with Portworx as of Jan 2026. Verify 4.17+ compatibility with Portworx support. |
 | OpenShift Virtualization        | 4.14                    | 4.17 or later           | Aligns with OCP version. For VM workloads.                              |
 | OpenShift Data Foundation (ODF) | 4.14 (optional)         | 4.17+ (optional)        | Optional for additional internal storage services (e.g., for registry).   |
-| **Portworx Enterprise**       | **3.2.x**               | **3.2.x or newer**      | **Required for persistent storage and data management.**                  |
+| **Portworx Enterprise**       | **3.5.0**               | **3.5.1 or newer**      | **Required for persistent storage and data management.** Requires Operator 25.5.0+ and Stork 25.6.0+. |
 | Red Hat Enterprise Linux CoreOS | Tied to OpenShift ver.  | Tied to OpenShift ver.  | Base OS for OpenShift nodes, version managed by OCP.                      |
 | Ansible                         | 2.15+ (optional)        | ansible-core 2.16+ (optional)| Recommended for configuration management and automation tasks.       |
 
@@ -661,20 +670,26 @@ Create a `StorageCluster` Custom Resource to deploy the Portworx platform.
       name: px-cluster
       namespace: portworx
     spec:
-      image: portworx/oci-monitor:3.2.0 # Use the latest stable version
+      image: portworx/oci-monitor:3.5.1 # Latest stable version as of Jan 2026
       kvdb:
-        internal: true # Uses internal KVDB (highly available on 3+ nodes)
+        internal: true # Uses internal KVDB - requires minimum 3 nodes
+        # IMPORTANT: Internal KVDB requires a dedicated metadata drive (64GB+ recommended, 150GB for production)
+        # Drive must provide minimum 450 IOPS
       storage:
         useAll: true # Automatically consumes all unformatted block devices (FlashArray LUNs)
-      userInterface:
-        enabled: true
-        image: portworx/px-central:3.0.0
+        # Ensure unformatted block devices are attached to worker nodes
+        # Portworx will aggregate these into storage pools
+        forceUseDisks: false
+        journalDevice: auto # Portworx will select optimal device for journal
       monitoring:
         telemetry:
           enabled: true
         prometheus:
           enabled: true
           exportMetrics: true
+      # Note: For full Portworx Central UI with backup/DR capabilities,
+      # install PX-Central separately via Helm chart
+      # See: https://docs.portworx.com/portworx-central-on-prem/
     ```
 4.  Click **Create**.
 5.  Portworx will now deploy. It may take a few minutes to download images and initialize the cluster.
@@ -697,7 +712,7 @@ kind: StorageClass
 apiVersion: storage.k8s.io/v1
 metadata:
   name: px-csi-db
-provisioner: kubernetes.io/portworx-volume
+provisioner: pxd.portworx.com
 parameters:
   repl: "2" # 2 replicas for High Availability
   io_profile: "db" # Database tuning profile
@@ -714,7 +729,7 @@ kind: StorageClass
 apiVersion: storage.k8s.io/v1
 metadata:
   name: px-csi-replicated
-provisioner: kubernetes.io/portworx-volume
+provisioner: pxd.portworx.com
 parameters:
   repl: "2"
   io_profile: "auto"
@@ -730,7 +745,7 @@ kind: StorageClass
 apiVersion: storage.k8s.io/v1
 metadata:
   name: px-csi-secure
-provisioner: kubernetes.io/portworx-volume
+provisioner: pxd.portworx.com
 parameters:
   repl: "2"
   encrypted: "true"
@@ -798,10 +813,205 @@ apiVersion: snapshot.storage.k8s.io/v1
 kind: VolumeSnapshotClass
 metadata:
   name: px-snapshot-class
-driver: kubernetes.io/portworx-volume
+  annotations:
+    snapshot.storage.kubernetes.io/is-default-class: "true"
+driver: pxd.portworx.com
 deletionPolicy: Delete
+parameters:
+  csi.openstorage.org/snapshot-type: local # Use "cloud" for cloud snapshots
 ```
 Apply: `[bastion]$ oc apply -f px-snapshot-class.yaml`
+
+**Creating a Snapshot:**
+```yaml
+# File: px-volume-snapshot.yaml
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: px-test-snapshot
+  namespace: default
+spec:
+  volumeSnapshotClassName: px-snapshot-class
+  source:
+    persistentVolumeClaimName: px-test-pvc
+```
+Apply: `[bastion]$ oc apply -f px-volume-snapshot.yaml`
+Check: `[bastion]$ oc get volumesnapshot -n default`
+
+**Restoring from a Snapshot:**
+```yaml
+# File: px-restore-pvc.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: px-restored-pvc
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: px-csi-replicated
+  resources:
+    requests:
+      storage: 2Gi
+  dataSource:
+    name: px-test-snapshot
+    kind: VolumeSnapshot
+    apiGroup: snapshot.storage.k8s.io
+```
+Apply: `[bastion]$ oc apply -f px-restore-pvc.yaml`
+
+**Verify Snapshot and Restore:**
+```bash
+# Check snapshot status
+[bastion]$ oc describe volumesnapshot px-test-snapshot -n default
+
+# Verify restored PVC is bound
+[bastion]$ oc get pvc px-restored-pvc -n default
+
+# Use pxctl to view snapshots (from within Portworx pod)
+[bastion]$ oc exec -n portworx <portworx-pod> -- /opt/pwx/bin/pxctl volume snapshot list
+```
+
+### 6. Portworx Best Practices and Licensing
+
+#### Licensing Requirements
+
+**Portworx Enterprise Editions:**
+1.  **Portworx Essentials (Free):**
+    - Up to 5 nodes
+    - 1 TB storage per node
+    - Limited features (no disaster recovery, encryption)
+    - Good for development/testing
+
+2.  **Portworx Enterprise:**
+    - Unlimited nodes and capacity
+    - Full feature set: encryption, DR, autopilot, security
+    - Requires commercial license
+    - Support subscription included
+
+**Applying License:**
+```bash
+# Method 1: Via pxctl
+[bastion]$ PX_POD=$(oc get pods -n portworx -l name=portworx -o jsonpath='{.items[0].metadata.name}')
+[bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl license activate <activation-id>
+
+# Method 2: Via License Server (for air-gapped environments)
+# Configure license server endpoint in StorageCluster spec
+```
+
+**Check License Status:**
+```bash
+[bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl license list
+```
+
+#### Best Practices
+
+**1. Node Labeling for Storage:**
+```bash
+# Label nodes that will provide Portworx storage
+[bastion]$ oc label node <worker-node-1> px/enabled=true
+[bastion]$ oc label node <worker-node-2> px/enabled=true
+[bastion]$ oc label node <worker-node-3> px/enabled=true
+
+# Label KVDB nodes (must be exactly 3)
+[bastion]$ oc label node <worker-node-1> px/metadata-node=true
+[bastion]$ oc label node <worker-node-2> px/metadata-node=true
+[bastion]$ oc label node <worker-node-3> px/metadata-node=true
+```
+
+Update StorageCluster to use node selectors:
+```yaml
+spec:
+  placement:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: px/enabled
+            operator: In
+            values:
+            - "true"
+```
+
+**2. Resource Limits for Portworx Pods:**
+```yaml
+# In StorageCluster spec
+spec:
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+```
+
+**3. Security - Enable PX-Security:**
+```yaml
+# In StorageCluster spec
+spec:
+  security:
+    enabled: true
+    auth:
+      selfSigned:
+        issuer: <your-issuer>
+        sharedSecret: <your-shared-secret>
+```
+
+**4. Volume Encryption with KMS:**
+```yaml
+# Example: Using Kubernetes Secrets as KMS
+# In StorageCluster spec
+spec:
+  secretsProvider: k8s
+```
+
+**5. Monitoring Integration:**
+- Enable Prometheus metrics (already configured in our StorageCluster)
+- Install Portworx-specific Grafana dashboards
+- Set up alerts for:
+  - Storage pool capacity (>80% utilization)
+  - KVDB health
+  - Node offline
+  - Volume provisioning failures
+
+**6. Backup Strategy:**
+- Use Portworx PX-Backup (separate product) for application-consistent backups
+- Configure snapshot schedules for critical volumes
+- Test restore procedures regularly
+- For OpenShift platform backups, use OADP (Velero) with Portworx snapshots
+
+**7. High Availability:**
+- Always use `repl: "2"` or `repl: "3"` for production volumes
+- Distribute KVDB nodes across failure domains if possible
+- Use anti-affinity rules for critical applications to spread replicas
+
+**8. Performance Optimization:**
+- Use `io_profile` parameters appropriate for workload:
+  - `db`: Database workloads
+  - `db_remote`: Replicated database workloads
+  - `sequential`: Large sequential I/O
+  - `cms`: Content management systems
+- Enable `priority_io: "high"` for latency-sensitive workloads
+- Consider dedicated NVMe drives for journal devices
+
+**9. Capacity Planning:**
+```bash
+# Monitor storage pool usage
+[bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl service pool show
+
+# Monitor volume usage
+[bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl volume list
+
+# Set up alerts when pool capacity exceeds 80%
+```
+
+**10. Regular Maintenance:**
+- Keep Portworx version updated (following upgrade procedures)
+- Review Portworx alerts weekly: `pxctl alerts show`
+- Monitor Pure Storage FlashArray health via Pure1
+- Test snapshot/restore procedures monthly
+- Validate KVDB health regularly
 
 ## OpenShift Virtualization Implementation
 
@@ -852,7 +1062,7 @@ This CR deploys and configures all necessary OpenShift Virtualization components
 4.  Monitor progress: `[bastion]$ oc get pods -n openshift-cnv -w`
 
 #### 3. Configure Storage for OpenShift Virtualization
-VMs require storage for their disks. Use the Pure Storage CSI.
+VMs require storage for their disks. Use Portworx with optimized settings for VM workloads.
 1.  **Create a dedicated StorageClass for Virtual Machine Disks (recommended):**
     ```yaml
     # File: px-vm-storageclass.yaml
@@ -862,10 +1072,10 @@ VMs require storage for their disks. Use the Pure Storage CSI.
       name: px-vm-replicated
       annotations:
         storageclass.kubernetes.io/is-default-class: "false"
-    provisioner: kubernetes.io/portworx-volume
+    provisioner: pxd.portworx.com
     parameters:
       repl: "2"
-      io_profile: "vm" # Optimized profile for VM workloads
+      io_profile: "db_remote" # Good for VM workloads requiring consistency
       priority_io: "high"
     reclaimPolicy: Delete
     allowVolumeExpansion: true
@@ -1441,23 +1651,148 @@ This section expands on troubleshooting techniques.
     *   Check Ingress Controller pods: `oc get pods -n openshift-ingress -l ingresscontroller.operator.openshift.io/deployment-ingresscontroller=default`.
     *   Logs of Ingress Controller pods.
 
-### Storage Issues (Pure Storage CSI)
-1.  **PVC Stuck in Pending:**
-    *   `oc describe pvc <pvc-name> -n <namespace>`: Look for events.
-    *   No suitable PV found? StorageClass exists? Provisioner correct?
-    *   Pure CSI controller logs: `oc logs -n pure-storage-csi-driver -l app=pure-csi-controller -c pure-csi-driver` (check container name).
-    *   Pure CSI node plugin logs (on the node where pod is scheduled): `oc logs -n pure-storage-csi-driver <csi-node-pod-name> -c pure-csi-driver`.
-2.  **Volume Attachment/Mount Issues:**
-    *   `oc describe pod <pod-name> -n <namespace>`: Look for mount errors.
-    *   Kubelet logs on the node: `journalctl -u kubelet` (filter for pod/volume).
-    *   Pure CSI node plugin logs.
-    *   Connectivity from node to Pure Storage (FC zoning, iSCSI ping/login).
-        *   FC: `systool -c fc_host -v` (on node via `oc debug node/...`).
-        *   iSCSI: `iscsiadm -m session` (on node via `oc debug node/...`).
+### Portworx Storage Issues
+
+#### Portworx Cluster Status
+1.  **Check StorageCluster Status:**
+    ```bash
+    [bastion]$ oc get storagecluster -n portworx
+    [bastion]$ oc describe storagecluster px-cluster -n portworx
+    ```
+    Status should be `Online`. Check conditions for errors.
+
+2.  **Check Portworx Pods:**
+    ```bash
+    [bastion]$ oc get pods -n portworx
+    [bastion]$ oc logs -n portworx -l name=portworx --tail=100
+    ```
+    All Portworx pods should be `Running`. Check logs for errors.
+
+3.  **Portworx Cluster Health (using pxctl):**
+    ```bash
+    # Get a Portworx pod name
+    [bastion]$ PX_POD=$(oc get pods -n portworx -l name=portworx -o jsonpath='{.items[0].metadata.name}')
+
+    # Check cluster status
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl status
+
+    # Check cluster health details
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl cluster provision-status
+    ```
+    Look for nodes in "Online" status, storage pools status, and any alerts.
+
+#### KVDB Issues
+4.  **Internal KVDB Health:**
+    ```bash
+    # Check KVDB members
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl service kvdb members
+
+    # Check KVDB endpoints
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl service kvdb endpoints
+    ```
+    **Common Issues:**
+    - Quorum lost: Requires at least 2 of 3 KVDB nodes online
+    - Insufficient metadata drive space or IOPS
+    - Network connectivity issues between KVDB nodes
+
+#### Storage Pool Issues
+5.  **Check Storage Pools:**
+    ```bash
+    # List storage pools
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl service pool show
+
+    # Check pool cache status
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl service pool cache status
+    ```
+    **Common Issues:**
+    - Pools in "Offline" or "Degraded" state
+    - No unformatted block devices available
+    - Drives not detected from Pure Storage (check FC/iSCSI connectivity)
+
+#### PVC Provisioning Issues
+6.  **PVC Stuck in Pending:**
+    ```bash
+    [bastion]$ oc describe pvc <pvc-name> -n <namespace>
+    ```
+    **Common Causes:**
+    - Wrong provisioner: Verify StorageClass uses `pxd.portworx.com`
+    - Insufficient storage capacity in Portworx pool
+    - Portworx cluster not fully initialized
+    - Check CSI controller logs:
+    ```bash
+    [bastion]$ oc logs -n portworx -l app=px-csi-driver --tail=50
+    ```
+
+7.  **Volume Mount Failures:**
+    ```bash
+    [bastion]$ oc describe pod <pod-name> -n <namespace>
+    ```
+    **Common Causes:**
+    - Volume not attached to node
+    - Filesystem corruption
+    - Check volume status:
+    ```bash
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl volume list
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl volume inspect <volume-id>
+    ```
+
+#### Node-Specific Issues
+8.  **Portworx Node Offline:**
+    ```bash
+    # Check node status in Portworx cluster
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl cluster list
+
+    # Check specific node details
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl cluster inspect <node-id>
+    ```
+    **Troubleshooting Steps:**
+    - Verify Portworx DaemonSet pod is running on the node
+    - Check Portworx OCI monitor service: `oc debug node/<node>` then `chroot /host` and `systemctl status portworx`
+    - Check for block device issues: `lsblk`, `multipath -ll`
+
+#### Alerts and Diagnostics
+9.  **Check Portworx Alerts:**
+    ```bash
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl alerts show
+
+    # Clear resolved alerts
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl alerts clear <alert-id>
+    ```
+
+10. **Generate Portworx Diagnostics:**
+    ```bash
+    # Generate diag bundle (creates tarball in /var/cores/)
+    [bastion]$ oc exec -n portworx $PX_POD -- /opt/pwx/bin/pxctl service diags -a
+
+    # Copy diag bundle from pod
+    [bastion]$ oc cp portworx/$PX_POD:/var/cores/<diag-file>.tar.gz ./px-diags.tar.gz
+    ```
+
+### Pure Storage Infrastructure Issues
+
+These issues relate to the underlying FlashArray that Portworx consumes:
+
+1.  **FlashArray Connectivity:**
+    - **FC:** Verify zoning on MDS switches, check HBA status on nodes
+    - **iSCSI:** Verify network connectivity, check iSCSI sessions
+    ```bash
+    # On worker node (via oc debug node/<node>)
+    [node]$ chroot /host
+    [node]$ systool -c fc_host -v  # For FC
+    [node]$ iscsiadm -m session    # For iSCSI
+    [node]$ multipath -ll           # Verify multipath
+    ```
+
+2.  **LUN Presentation:**
+    - Verify LUNs are presented to all Portworx worker nodes on Pure FlashArray
+    - Check host groups and volume connections in Pure1 or FlashArray GUI
+    - Ensure LUNs are unformatted (no partition table or filesystem)
+
 3.  **Performance Issues:**
-    *   Check latency/IOPS/bandwidth on Pure FlashArray and from within the pod (e.g., `fio`).
-    *   Network latency between node and array.
-    *   Ensure multipathing is active.
+    - Check latency/IOPS/bandwidth on Pure FlashArray GUI or CLI
+    - Check network latency between worker nodes and FlashArray
+    - Verify multipathing is active and all paths are healthy
+    - Monitor Pure Storage metrics in Pure1 portal
 
 ### Network Troubleshooting Tools
 *   **`oc exec -it <pod> ...`:** Run network tools from within a pod.
