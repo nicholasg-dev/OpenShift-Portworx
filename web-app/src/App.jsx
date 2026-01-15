@@ -224,12 +224,12 @@ function Introduction() {
       <div className="card">
         <h2>Purpose of this Document</h2>
         <p>
-          This comprehensive guide provides detailed instructions and best practices for planning, 
-          implementing, operating, and maintaining a Cisco Validated Design (CVD) for FlashStack 
+          This comprehensive guide provides detailed instructions and best practices for planning,
+          implementing, operating, and maintaining a Cisco Validated Design (CVD) for FlashStack
           with Red Hat OpenShift Container Platform on bare metal.
         </p>
         <p>
-          It covers Cisco UCS infrastructure, Pure Storage integration, OpenShift installation, 
+          It covers Cisco UCS infrastructure, Pure Storage integration, OpenShift installation,
           configuration, and ongoing management.
         </p>
       </div>
@@ -237,12 +237,12 @@ function Introduction() {
       <div className="card">
         <h2>Target Audience</h2>
         <p>
-          This document is intended for experienced infrastructure engineers, OpenShift administrators, 
-          solution architects, and technical personnel responsible for deploying and managing FlashStack 
+          This document is intended for experienced infrastructure engineers, OpenShift administrators,
+          solution architects, and technical personnel responsible for deploying and managing FlashStack
           solutions with OpenShift Container Platform.
         </p>
         <Alert type="info">
-          A foundational understanding of Cisco UCS, Pure Storage, Red Hat OpenShift, networking, 
+          A foundational understanding of Cisco UCS, Pure Storage, Red Hat OpenShift, networking,
           and virtualization concepts is assumed.
         </Alert>
       </div>
@@ -261,8 +261,8 @@ function Introduction() {
       </div>
 
       <Alert type="warning">
-        <strong>Disclaimer:</strong> This guide provides recommendations based on a validated design. 
-        Every environment is unique. Always refer to official documentation from Cisco, Pure Storage, 
+        <strong>Disclaimer:</strong> This guide provides recommendations based on a validated design.
+        Every environment is unique. Always refer to official documentation from Cisco, Pure Storage,
         and Red Hat before implementing in production.
       </Alert>
     </PageWrapper>
@@ -280,8 +280,8 @@ function SolutionOverview() {
       <div className="card">
         <h2>FlashStack Architecture</h2>
         <p>
-          FlashStack is a defined set of hardware and software that serves as an integrated 
-          foundation for both virtualized and non-virtualized solutions. This CVD implements 
+          FlashStack is a defined set of hardware and software that serves as an integrated
+          foundation for both virtualized and non-virtualized solutions. This CVD implements
           Red Hat OpenShift Container Platform on FlashStack using:
         </p>
         <ul>
@@ -316,6 +316,7 @@ function SolutionOverview() {
             ['OpenShift Virtualization', '4.14', '4.17 or later'],
             ['UCS Manager / FI Firmware', '4.3(2)', '4.3(4)+'],
             ['Pure Storage Purity OS', '6.3.x', '6.5.x+'],
+            ['Portworx Enterprise', '3.2.x', '3.2.x or newer'],
             ['Cisco Intersight', 'Base', 'Infrastructure Service'],
             ['Ansible', '2.15+', 'ansible-core 2.16+'],
           ]}
@@ -366,11 +367,11 @@ function Planning() {
           <li className="checklist-item"><input type="checkbox" className="checklist-checkbox" /> Firewall: Required ports open</li>
         </ul>
 
-        <h3>Pure Storage Preparation</h3>
+        <h3>Portworx Preparation</h3>
         <ul className="checklist">
-          <li className="checklist-item"><input type="checkbox" className="checklist-checkbox" /> Latest Purity OS installed</li>
-          <li className="checklist-item"><input type="checkbox" className="checklist-checkbox" /> API user created for CSI driver</li>
-          <li className="checklist-item"><input type="checkbox" className="checklist-checkbox" /> Pure1 monitoring connected</li>
+          <li className="checklist-item"><input type="checkbox" className="checklist-checkbox" /> Latest Purity OS installed (backend storage)</li>
+          <li className="checklist-item"><input type="checkbox" className="checklist-checkbox" /> 3+ Worker nodes for high availability</li>
+          <li className="checklist-item"><input type="checkbox" className="checklist-checkbox" /> Ports 9001-9015 open between nodes</li>
         </ul>
       </div>
 
@@ -407,7 +408,7 @@ function Infrastructure() {
 
       <div className="card">
         <h2>Cisco UCS and Network Deployment</h2>
-        
+
         <h3>1. Cisco Intersight Setup</h3>
         <ol>
           <li>Create or use an existing Cisco Intersight account</li>
@@ -440,7 +441,7 @@ Boot Mode: UEFI (Required for OCP 4.x)`}
 
       <div className="card">
         <h2>Pure Storage Configuration</h2>
-        
+
         <h3>1. FlashArray Initial Setup</h3>
         <ol>
           <li>Configure management interfaces (IP, netmask, gateway)</li>
@@ -451,7 +452,7 @@ Boot Mode: UEFI (Required for OCP 4.x)`}
 
         <h3>2. Create API User for CSI Driver</h3>
         <Alert type="info">
-          Create a dedicated user (e.g., <code>openshift-csi</code>) with <code>array_admin</code> role 
+          Create a dedicated user (e.g., <code>openshift-csi</code>) with <code>array_admin</code> role
           and generate an API token for CSI driver integration.
         </Alert>
       </div>
@@ -565,47 +566,52 @@ oc get co  # All should be AVAILABLE=True`}
   )
 }
 
-// Storage CSI Page
+// Storage CSI Page (Portworx)
 function StorageCSI() {
   return (
     <PageWrapper>
       <div className="content-header">
-        <h1>Storage Integration (Pure Storage CSI)</h1>
+        <h1>Storage Integration (Portworx Enterprise)</h1>
       </div>
 
       <div className="card">
-        <h2>1. Deploy Pure Storage CSI Operator</h2>
+        <h2>1. Install Portworx Operator</h2>
         <ol>
           <li>Navigate to <strong>Operators → OperatorHub</strong></li>
-          <li>Search for "Pure Storage CSI Operator"</li>
-          <li>Click <strong>Install</strong> (stable channel, all namespaces)</li>
+          <li>Search for "Portworx Enterprise"</li>
+          <li>Click <strong>Install</strong> (stable channel, create 'portworx' namespace)</li>
           <li>Wait for operator installation to complete</li>
         </ol>
       </div>
 
       <div className="card">
-        <h2>2. Create Storage Credentials Secret</h2>
+        <h2>2. Configure StorageCluster</h2>
+        <p>Create a <code>StorageCluster</code> to deploy the Portworx platform using FlashArray LUNs.</p>
         <CodeBlock
           language="yaml"
-          code={`apiVersion: v1
-kind: Secret
+          title="px-storagecluster.yaml"
+          code={`apiVersion: core.libopenstorage.org/v1
+kind: StorageCluster
 metadata:
-  name: pure-storage-csi-credentials
-  namespace: pure-storage-csi-driver
-type: Opaque
-stringData:
-  arrays: |-
-    [{
-        "FlashArray": {
-            "ManagementEndpoint": "192.168.10.100",
-            "APIToken": "your-api-token"
-        },
-        "Labels": { "topology.purestorage.com/array-name": "FlashArray-A" }
-    }]`}
+  name: px-cluster
+  namespace: portworx
+spec:
+  image: portworx/oci-monitor:3.2.0
+  kvdb:
+    internal: true
+  storage:
+    useAll: true # Consumes unformatted LUNs
+  userInterface:
+    enabled: true
+    image: portworx/px-central:3.0.0
+  monitoring:
+    prometheus:
+      enabled: true
+      exportMetrics: true`}
         />
         <CodeBlock
           language="bash"
-          code={`oc apply -f pure-csi-secret.yaml`}
+          code={`oc get pods -n portworx # Verify deployment`}
         />
       </div>
 
@@ -613,18 +619,31 @@ stringData:
         <h2>3. Create StorageClasses</h2>
         <CodeBlock
           language="yaml"
-          title="pure-block-prod.yaml"
+          title="px-csi-db.yaml"
           code={`apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
-  name: pure-block-fc-prod
-provisioner: csi.purestorage.com
+  name: px-csi-db
+provisioner: kubernetes.io/portworx-volume
 parameters:
-  csi.storage.k8s.io/fstype: xfs
-  backend: block
-reclaimPolicy: Delete
+  repl: "2"
+  io_profile: "db"
+  priority_io: "high"
 allowVolumeExpansion: true
-volumeBindingMode: WaitForFirstConsumer`}
+reclaimPolicy: Delete`}
+        />
+        <CodeBlock
+          language="yaml"
+          title="px-csi-replicated.yaml"
+          code={`apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: px-csi-replicated
+provisioner: kubernetes.io/portworx-volume
+parameters:
+  repl: "2"
+  io_profile: "auto"
+allowVolumeExpansion: true`}
         />
       </div>
 
@@ -632,23 +651,23 @@ volumeBindingMode: WaitForFirstConsumer`}
         <h2>4. Test Dynamic Provisioning</h2>
         <CodeBlock
           language="yaml"
-          title="test-pvc.yaml"
+          title="test-pvc-px.yaml"
           code={`apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: pure-test-pvc
+  name: px-test-pvc
 spec:
   accessModes:
     - ReadWriteOnce
   resources:
     requests:
       storage: 2Gi
-  storageClassName: pure-block-fc-prod`}
+  storageClassName: px-csi-replicated`}
         />
         <CodeBlock
           language="bash"
-          code={`oc apply -f test-pvc.yaml
-oc get pvc pure-test-pvc  # Should become Bound`}
+          code={`oc apply -f test-pvc-px.yaml
+oc get pvc px-test-pvc  # Should become Bound`}
         />
       </div>
     </PageWrapper>
@@ -710,7 +729,7 @@ function DayTwoOps() {
       <div className="content-header"><h1>Day 2 Operations</h1></div>
       <div className="card">
         <h2>Monitoring & Observability</h2>
-        <p>OpenShift includes Prometheus and Grafana for platform monitoring. Enable user workload monitoring for application metrics.</p>
+        <p>OpenShift includes Prometheus and Grafana for platform monitoring. Enable user workload monitoring for application metrics and Portworx telemetry.</p>
         <CodeBlock
           language="bash"
           code={`# Check cluster health
@@ -857,7 +876,7 @@ function Advanced() {
         <h2>Workload Scenarios</h2>
         <ul>
           <li><strong>AI/ML:</strong> GPU integration with NVIDIA Operator, OpenDataHub</li>
-          <li><strong>High-Performance Databases:</strong> PostgreSQL, MongoDB with Pure CSI</li>
+          <li><strong>High-Performance Databases:</strong> PostgreSQL, MongoDB with Portworx</li>
           <li><strong>Multi-Cluster:</strong> Red Hat ACM for cluster management</li>
           <li><strong>Serverless:</strong> OpenShift Serverless (Knative)</li>
           <li><strong>Service Mesh:</strong> OpenShift Service Mesh (Istio)</li>

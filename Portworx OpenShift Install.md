@@ -64,7 +64,7 @@ The solution integrates multiple components in a validated architecture:
 -   **Container and VM Support**: Run both containerized and virtualized workloads with OpenShift Virtualization.
 -   **Security**: Integrated security at all layers with validated configurations.
 -   **Resiliency**: Designed for no single point of failure with redundant components.
--   **Operational Efficiency**: Unified management plane opportunities with comprehensive monitoring.
+-   **Operational Efficiency**: Unified management plane opportunities with comprehensive monitoring via Portworx Central.
 
 ### Hardware Requirements
 
@@ -94,6 +94,7 @@ The solution integrates multiple components in a validated architecture:
 | OpenShift Container Platform    | 4.14                    | 4.17 or later           | For newest platform capabilities and support lifecycle.                   |
 | OpenShift Virtualization        | 4.14                    | 4.17 or later           | Aligns with OCP version. For VM workloads.                              |
 | OpenShift Data Foundation (ODF) | 4.14 (optional)         | 4.17+ (optional)        | Optional for additional internal storage services (e.g., for registry).   |
+| **Portworx Enterprise**       | **3.2.x**               | **3.2.x or newer**      | **Required for persistent storage and data management.**                  |
 | Red Hat Enterprise Linux CoreOS | Tied to OpenShift ver.  | Tied to OpenShift ver.  | Base OS for OpenShift nodes, version managed by OCP.                      |
 | Ansible                         | 2.15+ (optional)        | ansible-core 2.16+ (optional)| Recommended for configuration management and automation tasks.       |
 
@@ -629,211 +630,129 @@ Ensure UCS servers are set to boot from PXE or the virtual media provided by the
     *   Test storage provisioning with a sample PVC (see Pure Storage CSI section).
 5.  **Configure Authentication and Authorization:** As mentioned, set up an IdP.
 
-## Storage Integration and Configuration (Pure Storage CSI)
+## Storage Integration and Configuration (Portworx Enterprise)
 
-This section details deploying and configuring the Pure Storage CSI driver.
+Portworx Enterprise is the validated storage solution for FlashStack environments, providing a cloud-native, highly available data platform for OpenShift. It aggregates FlashArray LUNs attached to worker nodes into a cohesive storage pool.
 
-### 1. Deploy Pure Storage CSI Operator
+### 1. Install Portworx Operator
 
-1.  Log in to the OpenShift console as `kubeadmin` or a user with `cluster-admin` privileges.
+1.  Log in to the OpenShift console.
 2.  Navigate to **Operators → OperatorHub**.
-3.  Search for "Pure Storage CSI Operator" (ensure it's the Red Hat Certified one).
+3.  Search for "Portworx Enterprise".
 4.  Click **Install**.
-    *   **Update Channel:** Select a stable channel (e.g., `stable`, `latest`, check Pure's docs for recommended).
-    *   **Installation Mode:** `All namespaces on the cluster (default)`.
-    *   **Installed Namespace:** `openshift-operators` (default).
-    *   **Update Approval:** `Automatic` or `Manual`.
-5.  Click **Install** and wait for the operator to be installed successfully.
+    *   **Update Channel:** `stable`.
+    *   **Installation Mode:** `A specific namespace on the cluster`.
+    *   **Installed Namespace:** Select `Create Project` and name it `portworx`.
+    *   **Update Approval:** `Automatic`.
+5.  Click **Install** and wait for the operator to be ready.
 
-### 2. Create Pure Storage Array Credentials Secret
+### 2. Configure StorageCluster
 
-Create a Kubernetes secret containing the API token for the FlashArray user you created earlier.
-**File: `pure-csi-secret.yaml`**
-```yaml
-apiVersion: v1
-kind: Secret
-metadata:
-  name: pure-storage-csi-credentials # Or a name of your choice
-  namespace: pure-storage-csi-driver # CSI driver's namespace
-type: Opaque
-stringData:
-  # Option 1: Using arrays definition directly in secret (for one or more arrays)
-  arrays: |-
-    [{
-        "FlashArray": {
-            "ManagementEndpoint": "192.168.10.100", # IP or FQDN of FlashArray A
-            "APIToken": "your-api-token-for-array-A"
-        },
-        "Labels": { "topology.purestorage.com/array-name": "FlashArray-A" }
-    },
-    {
-        "FlashArray": {
-            "ManagementEndpoint": "192.168.10.101", # IP or FQDN of FlashArray B (optional)
-            "APIToken": "your-api-token-for-array-B"
-        },
-        "Labels": { "topology.purestorage.com/array-name": "FlashArray-B" }
-    }]
-  # Option 2: If using a values.yaml approach with Helm (less common for Operator install)
-  # pure.json: |-
-  #   {
-  #     "FlashArrays": [
-  #       {
-  #         "MgmtEndPoint": "192.168.10.100",
-  #         "APIToken": "your-api-token-for-array-A"
-  #       }
-  #       // Add more arrays if needed
-  #     ],
-  #     "FlashBlades": [] // If using FlashBlade
-  #   }
-```
-**Note:** The `pure-storage-csi-driver` namespace is typically where the CSI driver components run. Check the Operator's documentation for the exact namespace. The `arrays` format is common for modern CSI driver versions.
+Create a `StorageCluster` Custom Resource to deploy the Portworx platform.
 
-Apply the secret:
-```bash
-[bastion]$ oc apply -f pure-csi-secret.yaml
-```
+1.  Navigate to **Operators → Installed Operators** in the `portworx` namespace.
+2.  Click **Portworx Enterprise** → **StorageCluster** tab → **Create StorageCluster**.
+3.  You can use the form view or YAML view. Review the following YAML configuration, which ensures Portworx consumes unformatted FlashArray LUNs present on the nodes.
 
-### 3. Create Pure Storage CSI Driver Custom Resource (PureCSIDriver)
-After the operator is installed, you create a `PureCSIDriver` CR to deploy the actual CSI driver components (controller, node plugins).
-1.  Navigate to **Operators → Installed Operators**.
-2.  Select the "Pure Storage CSI Operator".
-3.  Find the "PureCSIDriver" API and click **Create Instance**.
-4.  Configure the YAML:
     ```yaml
-    apiVersion: operator.purestorage.com/v1alpha1 # Check API version from Operator
-    kind: PureCSIDriver
+    apiVersion: core.libopenstorage.org/v1
+    kind: StorageCluster
     metadata:
-      name: pure-csi # Name of the driver instance
-      namespace: pure-storage-csi-driver # Namespace where driver components will run
+      name: px-cluster
+      namespace: portworx
     spec:
-      # ClusterID is optional, used for identifying which cluster owns volumes if sharing arrays
-      # clusterID: "flashstack-ocp-cluster1"
-      namespace: pure-storage-csi-driver # Redundant, but often present
-      # imagePullPolicy: IfNotPresent # Or Always
-      # logLevel: info # Or debug
-
-      # Define default SAN protocol (fc or iscsi)
-      # This can be overridden in StorageClasses
-      defaultSANTransport: fc # or "iscsi"
-
-      # Array connection details (often taken from the secret, but can be specified here too)
-      # If specified here, it might override/complement the secret
-      # Ensure this matches how your chosen CSI version expects array config.
-      # Modern versions prefer array config fully in the secret.
-      # flasharray:
-      #   credentials: pure-storage-csi-credentials # Name of the secret
-
-      # Tolerations if your nodes have specific taints CSI components need to tolerate
-      # tolerations:
-      # - key: "key"
-      #   operator: "Exists"
-      #   effect: "NoSchedule"
+      image: portworx/oci-monitor:3.2.0 # Use the latest stable version
+      kvdb:
+        internal: true # Uses internal KVDB (highly available on 3+ nodes)
+      storage:
+        useAll: true # Automatically consumes all unformatted block devices (FlashArray LUNs)
+      userInterface:
+        enabled: true
+        image: portworx/px-central:3.0.0
+      monitoring:
+        telemetry:
+          enabled: true
+        prometheus:
+          enabled: true
+          exportMetrics: true
     ```
-    **Important:** Refer to the specific Pure Storage CSI Operator documentation for the exact structure of the `PureCSIDriver` CR, as it can change between operator versions. The trend is to simplify this CR and put more config into the Secret or ConfigMaps.
-
-5.  Click **Create**. This will deploy the CSI controller pods and daemonsets for node plugins.
-6.  Verify CSI pods are running:
+4.  Click **Create**.
+5.  Portworx will now deploy. It may take a few minutes to download images and initialize the cluster.
+6.  **Verify status via CLI:**
     ```bash
-    [bastion]$ oc get pods -n pure-storage-csi-driver # Or the namespace you used
+    [bastion]$ oc get pods -n portworx
+    [bastion]$ oc get storagecluster -n portworx
     ```
-    You should see controller pods and node pods (one per OCP node).
+    Wait until the `StorageCluster` status is `Online`.
 
-### 4. Create StorageClasses
+### 3. Create StorageClasses
 
-Define StorageClasses to allow dynamic provisioning of storage with different characteristics.
+Portworx allows defining granular storage policies (IO profiles, replication factors) via StorageClasses.
 
-**Example: `pure-block-prod.yaml` (Fibre Channel, High Performance)**
+**Example: `px-csi-db` (High Performance Database)**
+Optimized for databases (PostgreSQL, MySQL, etc.) with high I/O priority and database-specific tuning.
+
 ```yaml
-apiVersion: storage.k8s.io/v1
 kind: StorageClass
+apiVersion: storage.k8s.io/v1
 metadata:
-  name: pure-block-fc-prod
-  annotations:
-    storageclass.kubernetes.io/is-default-class: "false" # Set one SC as default if desired
-provisioner: csi.purestorage.com # Check exact provisioner name from Pure CSI docs
+  name: px-csi-db
+provisioner: kubernetes.io/portworx-volume
 parameters:
-  csi.storage.k8s.io/fstype: xfs # Or ext4
-  backend: block
-  # For FC, protocol is usually implicitly handled or specified if overriding default
-  # san_protocol: fc # Optional, if defaultSANTransport in PureCSIDriver CR isn't FC
-
-  # Pure Storage Specific Parameters (check Pure CSI docs for all options)
-  # purestorage.com/qos: "gold" # If you have QoS policies on FlashArray
-  # purestorage.com/protectiongroup: "ocp-prod-pg" # Assign to a protection group
-  # purestorage.com/tags: "environment:prod,app:myapp"
-reclaimPolicy: Delete # Or Retain (Retain keeps PV and backend volume after PVC deletion)
+  repl: "2" # 2 replicas for High Availability
+  io_profile: "db" # Database tuning profile
+  priority_io: "high"
 allowVolumeExpansion: true
-volumeBindingMode: WaitForFirstConsumer # Recommended for block, ensures pod placement before provisioning
+reclaimPolicy: Delete
 ```
 
-**Example: `pure-block-iscsi-dev.yaml` (iSCSI, General Purpose)**
-```yaml
-apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata:
-  name: pure-block-iscsi-dev
-provisioner: csi.purestorage.com
-parameters:
-  csi.storage.k8s.io/fstype: xfs
-  backend: block
-  san_protocol: iscsi # Explicitly state iSCSI if not default
+**Example: `px-csi-replicated` (General Purpose)**
+Good for general workloads that need replication but no specific tuning.
 
-  # purestorage.com/qos: "silver"
-reclaimPolicy: Delete
+```yaml
+kind: StorageClass
+apiVersion: storage.k8s.io/v1
+metadata:
+  name: px-csi-replicated
+provisioner: kubernetes.io/portworx-volume
+parameters:
+  repl: "2"
+  io_profile: "auto"
 allowVolumeExpansion: true
-volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
 ```
 
-**Example: `pure-file-rwx.yaml` (NFS for ReadWriteMany, if FlashArray File Services are enabled)**
+**Example: `px-csi-secure` (Encrypted)**
+Uses volume encryption (requires setting up a cluster secret/KMS).
+
 ```yaml
-apiVersion: storage.k8s.io/v1
 kind: StorageClass
+apiVersion: storage.k8s.io/v1
 metadata:
-  name: pure-file-rwx
-provisioner: csi.purestorage.com
+  name: px-csi-secure
+provisioner: kubernetes.io/portworx-volume
 parameters:
-  backend: file
-  # purestorage.com/nfs_export_rules: "*(rw,no_root_squash)" # Example export rules
-  # purestorage.com/qos: "bronze"
-reclaimPolicy: Delete
+  repl: "2"
+  encrypted: "true"
 allowVolumeExpansion: true
-# volumeBindingMode: Immediate # Often used for file, but WaitForFirstConsumer is also valid
+reclaimPolicy: Delete
 ```
 
 Apply the StorageClasses:
 ```bash
-[bastion]$ oc apply -f pure-block-prod.yaml
-[bastion]$ oc apply -f pure-block-iscsi-dev.yaml
-[bastion]$ oc apply -f pure-file-rwx.yaml # If using file
-[bastion]$ oc get sc # Verify they are created
+[bastion]$ oc apply -f px-csi-db.yaml
+[bastion]$ oc apply -f px-csi-replicated.yaml
 ```
 
-### 5. Configure Pure Storage Snapshot Controller (VolumeSnapshotClass)
-The CSI driver usually includes snapshot capabilities. Create a `VolumeSnapshotClass`.
-**File: `pure-snapshotclass.yaml`**
-```yaml
-apiVersion: snapshot.storage.k8s.io/v1
-kind: VolumeSnapshotClass
-metadata:
-  name: pure-block-snapshotclass # Name it meaningfully
-driver: csi.purestorage.com # Must match the provisioner name in your StorageClasses
-deletionPolicy: Delete # 'Delete' removes snapshot on FlashArray when VolumeSnapshot object is deleted. 'Retain' keeps it.
-# parameters: # Optional driver-specific parameters for snapshots
-  # purestorage.com/protectiongroup-snapshot: "true" # Example: if you want to snapshot entire PG
-```
-Apply it:
-```bash
-[bastion]$ oc apply -f pure-snapshotclass.yaml
-```
+### 4. Test Dynamic Provisioning
 
-### 6. Test Dynamic Provisioning and Snapshots
 **Test PVC:**
 ```yaml
-# File: test-pvc.yaml
+# File: test-pvc-px.yaml
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: pure-test-pvc
+  name: px-test-pvc
   namespace: default
 spec:
   accessModes:
@@ -841,19 +760,18 @@ spec:
   resources:
     requests:
       storage: 2Gi
-  storageClassName: pure-block-fc-prod # Use one of your created SCs
+  storageClassName: px-csi-replicated
 ```
-Apply: `[bastion]$ oc apply -f test-pvc.yaml`
-Check: `[bastion]$ oc get pvc pure-test-pvc -n default` (Status should become `Bound`)
-Also check on the FlashArray GUI/CLI that a volume was created.
+Apply: `[bastion]$ oc apply -f test-pvc-px.yaml`
+Check: `[bastion]$ oc get pvc px-test-pvc -n default` (Status should be `Bound`)
 
-**Test Pod using PVC:**
+**Test Pod:**
 ```yaml
-# File: test-pod-pure.yaml
+# File: test-pod-px.yaml
 apiVersion: v1
 kind: Pod
 metadata:
-  name: pure-test-pod
+  name: px-test-pod
   namespace: default
 spec:
   containers:
@@ -861,31 +779,29 @@ spec:
     name: nginx
     volumeMounts:
     - mountPath: /usr/share/nginx/html
-      name: my-pure-volume
+      name: my-px-volume
   volumes:
-  - name: my-pure-volume
+  - name: my-px-volume
     persistentVolumeClaim:
-      claimName: pure-test-pvc
+      claimName: px-test-pvc
 ```
-Apply: `[bastion]$ oc apply -f test-pod-pure.yaml`
-Check: `[bastion]$ oc get pod pure-test-pod -n default` (Should be `Running`)
+Apply: `[bastion]$ oc apply -f test-pod-px.yaml`
+Verify: `[bastion]$ oc exec -it px-test-pod -- df -h /usr/share/nginx/html`
 
-**Test Snapshot:**
+### 5. Snapshot Configuration (Stork)
+
+Portworx uses **Stork** (Storage Orchestrator Runtime for Kubernetes) for snapshots and scheduling.
+
+**Snapshot Class:**
 ```yaml
-# File: test-snapshot.yaml
 apiVersion: snapshot.storage.k8s.io/v1
-kind: VolumeSnapshot
+kind: VolumeSnapshotClass
 metadata:
-  name: pure-test-snapshot
-  namespace: default
-spec:
-  volumeSnapshotClassName: pure-block-snapshotclass
-  source:
-    persistentVolumeClaimName: pure-test-pvc
+  name: px-snapshot-class
+driver: kubernetes.io/portworx-volume
+deletionPolicy: Delete
 ```
-Apply: `[bastion]$ oc apply -f test-snapshot.yaml`
-Check: `[bastion]$ oc get volumesnapshot -n default` (READYTOUSE should be true)
-Also check on FlashArray that a snapshot was created for the volume.
+Apply: `[bastion]$ oc apply -f px-snapshot-class.yaml`
 
 ## OpenShift Virtualization Implementation
 
@@ -939,23 +855,22 @@ This CR deploys and configures all necessary OpenShift Virtualization components
 VMs require storage for their disks. Use the Pure Storage CSI.
 1.  **Create a dedicated StorageClass for Virtual Machine Disks (recommended):**
     ```yaml
-    # File: pure-vm-storageclass.yaml
+    # File: px-vm-storageclass.yaml
     apiVersion: storage.k8s.io/v1
     kind: StorageClass
     metadata:
-      name: pure-vm-block # Or pure-vm-fc, pure-vm-iscsi
+      name: px-vm-replicated
       annotations:
         storageclass.kubernetes.io/is-default-class: "false"
-    provisioner: csi.purestorage.com # Your Pure CSI provisioner
+    provisioner: kubernetes.io/portworx-volume
     parameters:
-      csi.storage.k8s.io/fstype: xfs
-      backend: block
-      # Add any Pure-specific params like QoS, protection group, etc.
-    reclaimPolicy: Delete # Or Retain, depending on your data persistence needs for VMs
+      repl: "2"
+      io_profile: "vm" # Optimized profile for VM workloads
+      priority_io: "high"
+    reclaimPolicy: Delete
     allowVolumeExpansion: true
-    volumeBindingMode: WaitForFirstConsumer
     ```
-    Apply: `[bastion]$ oc apply -f pure-vm-storageclass.yaml`
+    Apply: `[bastion]$ oc apply -f px-vm-storageclass.yaml`
 
 2.  **Set Default StorageClass for DataVolumes (CDI):**
     CDI imports VM images into PVCs. You can set a default StorageClass for these operations.
@@ -967,7 +882,8 @@ VMs require storage for their disks. Use the Pure Storage CSI.
         spec:
           config:
             # ... other CDI config ...
-            defaultStorageClass: pure-vm-block # Your VM storage class
+            # ... other CDI config ...
+            defaultStorageClass: px-vm-replicated # Your VM storage class
         ```
     Alternatively, users will specify the StorageClass when creating DataVolumes or VMs.
 
@@ -1140,22 +1056,22 @@ Effective Day 2 operations are crucial for maintaining a healthy, performant, an
 1.  **Core Platform Monitoring:** Enabled by default, monitors cluster components.
 2.  **User Workload Monitoring:**
     *   Enable it to monitor your own applications:
-        *   (The `cluster-monitoring-config` ConfigMap example to enable `enableUserWorkload` and configure persistent storage for Prometheus/Alertmanager/Grafana using Pure StorageClasses was excellent).
+        *   (The `cluster-monitoring-config` ConfigMap example to enable `enableUserWorkload` and configure persistent storage for Prometheus/Alertmanager/Grafana using Portworx StorageClasses was excellent).
 3.  **Custom Alerting Rules:**
-    *   Create `PrometheusRule` CRs for custom alerts specific to your applications or FlashStack components (e.g., Pure Storage metrics if an exporter is available and scraped).
-        *   (The `PureStorageVolumeHighLatency` and `PureStorageHighUtilization` alert examples were very good. Note: These rely on having a Prometheus exporter for Pure Storage that exposes these metrics, which might be a separate deployment).
+    *   Create `PrometheusRule` CRs for custom alerts specific to your applications or FlashStack components.
+        *   (The `PortworxVolumeUsageHigh` and `PortworxStorageClusterStatus` alert examples were very good).
 4.  **Grafana Dashboards:**
     *   Use built-in dashboards.
     *   Create/import custom Grafana dashboards for FlashStack components or applications.
-        *   (The ConfigMap example for injecting a custom Pure Storage dashboard was good).
-        *   Explore community dashboards or dashboards from Pure Storage (if available).
+        *   (The ConfigMap example for injecting a custom Portworx dashboard was good).
+        *   Explore community dashboards or dashboards from Portworx (PX-Central).
 5.  **Pure1 Monitoring:** Leverage Pure1 for array-level health, performance, and capacity analytics.
 
 #### Centralized Logging (OpenShift Logging Stack)
 1.  **Deploy OpenShift Logging Stack (EFK/Loki):**
     *   Uses Elasticsearch/Fluentd/Kibana (EFK) or Loki/Fluentd/Grafana.
-    *   (The `ClusterLogging` CR example for EFK with Pure Storage SC was excellent).
-    *   Configure storage persistence for Elasticsearch/Loki using Pure Storage (RWX with Pure File for multiple ES pods, or RWO for single instances/Loki).
+    *   (The `ClusterLogging` CR example for EFK with Portworx StorageClasses was excellent).
+    *   Configure storage persistence for Elasticsearch/Loki using Portworx (RWX with Portworx Shared for multiple ES pods, or RWO for single instances/Loki).
 2.  **Log Retention Policies:**
     *   Configure Elasticsearch Index Management (ILM) policies or Loki retention policies to manage log storage.
         *   (The `IndexManagement` CR example for different log types was very detailed and useful).
